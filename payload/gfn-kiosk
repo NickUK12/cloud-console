@@ -1,0 +1,25 @@
+#!/bin/bash
+# Started from ~/.bash_profile on tty1. Runs sway with the kiosk config; sway runs the app loop.
+if lspci -nn 2>/dev/null | grep -Ei 'vga|display' | grep -qi intel; then
+  export LIBVA_DRIVER_NAME=iHD
+else
+  export LIBVA_DRIVER_NAME=radeonsi
+fi
+# GeForce NOW decodes with Vulkan Video. RADV still hides it behind a flag (the app sets the old
+# RADV_PERFTEST name itself; newer Mesa wants RADV_EXPERIMENTAL). Confirmed on the 2200G (Mesa 26.1):
+# h264 + h265 decode exposed with the flag on.
+export RADV_PERFTEST=video_decode RADV_EXPERIMENTAL=video_decode
+export XDG_CURRENT_DESKTOP=sway XDG_SESSION_TYPE=wayland
+export SDL_VIDEODRIVER=wayland
+# Flatpak apps' .desktop files (Firefox as the link handler) must be visible to the portal.
+export XDG_DATA_DIRS="/var/lib/flatpak/exports/share:/usr/local/share:/usr/share"
+LOG="$HOME/gfn.log"
+# Start fresh when the log passes 20 MB.
+[ -f "$LOG" ] && [ "$(stat -c %s "$LOG")" -gt 20000000 ] && : > "$LOG"
+# Clear anything a previous session left behind.
+pkill -f /usr/local/bin/gfn-app-loop; pkill -f /usr/local/bin/gfn-hotkeys
+while true; do
+  sway -c /etc/gfn/sway.config >> "$LOG" 2>&1
+  pkill -f /usr/local/bin/gfn-app-loop; pkill -f /usr/local/bin/gfn-hotkeys
+  sleep 1
+done

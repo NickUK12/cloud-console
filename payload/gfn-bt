@@ -1,0 +1,22 @@
+#!/bin/bash
+# Bluetooth helper for SSH sessions on the GFN box.
+#   gfn-bt list           paired + nearby devices
+#   gfn-bt pair           scan 60 s; the gfn-btpair daemon pairs any gamepad that shows up
+#   gfn-bt forget <mac>   remove a paired device
+#   gfn-bt menu           open the on-screen Bluetooth menu on the TV
+#   gfn-bt power          open the on-screen power menu on the TV
+case "${1:-list}" in
+  list)   bluetoothctl devices Paired | sed 's/^/paired: /'; bluetoothctl devices | sed 's/^/known:  /' ;;
+  pair)   echo "Put the controller in pairing mode now..."; bluetoothctl --timeout 60 scan on >/dev/null
+          for m in $(bluetoothctl devices | awk '{print $2}'); do
+            bluetoothctl info "$m" | grep -q 'Icon: input-gaming' && ! bluetoothctl info "$m" | grep -q 'Paired: yes' &&
+              { bluetoothctl pair "$m"; bluetoothctl trust "$m"; bluetoothctl connect "$m"; }
+          done; bluetoothctl devices Paired ;;
+  forget) bluetoothctl remove "${2:?usage: gfn-bt forget <mac>}" ;;
+  power)  sock=$(ls /run/user/"$(id -u gfn)"/sway-ipc.*.sock 2>/dev/null | head -1)
+          sudo -u gfn SWAYSOCK="$sock" swaymsg exec "/usr/local/bin/gfn-overlay power" ;;
+  menu)   sock=$(ls /run/user/"$(id -u gfn)"/sway-ipc.*.sock 2>/dev/null | head -1)
+          [ -n "$sock" ] || { echo "sway is not running"; exit 1; }
+          sudo -u gfn SWAYSOCK="$sock" swaymsg exec /usr/local/bin/gfn-btmenu ;;
+  *)      sed -n "2,7p" "$0" ;;
+esac

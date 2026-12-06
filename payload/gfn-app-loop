@@ -1,0 +1,35 @@
+#!/bin/bash
+# Keeps the chosen streaming app running on workspace 1, relaunching it whenever it exits.
+# The choice (geforcenow | steam | moonlight) lives in ~/.config/gfn-appliance/app; the system menu
+# (hold the Xbox button) writes it and stops the running app, and this loop starts the new one.
+# Extra flags per app: /etc/gfn/<app>-flags (one line), e.g. --ozone-platform=wayland
+CHOICE="$HOME/.config/gfn-appliance/app"
+mkdir -p "$(dirname "$CHOICE")"
+# Exit with our sway session: otherwise a restarted session leaves this loop running and two
+# copies of the app fight over the screen.
+alive() { [ -S "$SWAYSOCK" ] && swaymsg -q -t get_version 2>/dev/null; }
+while alive; do
+  app=$(cat "$CHOICE" 2>/dev/null || echo geforcenow)
+  case "$app" in
+    steam)     id=com.valvesoftware.Steam; DEFAULT_FLAGS="-gamepadui" ;;
+    moonlight) id=com.moonlight_stream.Moonlight; DEFAULT_FLAGS="" ;;
+    *)         app=geforcenow; id=com.nvidia.geforcenow; DEFAULT_FLAGS="" ;;
+  esac
+  FLAGS="$DEFAULT_FLAGS $(cat "/etc/gfn/$app-flags" 2>/dev/null || true)"
+  echo "[$(date '+%F %T')] starting $app"
+  # shellcheck disable=SC2086
+  if [ "$app" = moonlight ]; then
+    # Moonlight must decode with VA-API. With RADV's Vulkan video flag set (needed by GeForce NOW)
+    # it tries Vulkan decoding, fails, and drops to software decoding: too slow at 1440p, so
+    # streams disconnect.
+    # Run it through XWayland: on native Wayland its Vulkan renderer sometimes breaks sway's
+    # explicit-sync protocol (wp_linux_drm_syncobj "Acquire point set but no buffer attached"),
+    # sway drops the connection and the stream ends back at the app list.
+    env -u RADV_PERFTEST -u RADV_EXPERIMENTAL SDL_VIDEODRIVER=x11 QT_QPA_PLATFORM=xcb \
+      flatpak run --nosocket=wayland --socket=x11 "$id" $FLAGS
+  else
+    flatpak run "$id" $FLAGS
+  fi
+  echo "[$(date '+%F %T')] $app exited ($?)"
+  sleep 2
+done

@@ -1,0 +1,5 @@
+#!/bin/sh
+# Opens links in the background and returns at once. Without a desktop environment the real
+# xdg-open runs the browser in the foreground and only returns when it closes. GeForce NOW waits
+# for xdg-open to exit before it serves its sign-in callback on localhost:2259, so sign-in hung.
+setsid -f /usr/bin/xdg-open "$@" >/dev/null 2>&1 </dev/null

@@ -1,0 +1,74 @@
+#!/usr/bin/python3
+"""Controller hotkeys (hold-to-trigger, so normal taps in games do nothing):
+  View + Menu (Back + Start) held 2 s  -> Bluetooth menu
+  Xbox button held 3 s                 -> system menu: switch GFN/Steam, Bluetooth, power
+                                          (a short press still goes to the app's own menu)
+
+Runs inside the sway session (started from the sway config), reading /dev/input as the kiosk user
+(member of the input group). It only listens, never grabs, so games still get every button.
+"""
+import asyncio
+import os
+import subprocess
+import time
+
+import evdev
+from evdev import ecodes as e
+
+# (buttons held together, seconds, command)
+COMBOS = [
+    (frozenset({e.BTN_SELECT, e.BTN_START}), 2.0, ["/usr/local/bin/gfn-overlay", "bt"]),
+    (frozenset({e.BTN_MODE}), 3.0, ["/usr/local/bin/gfn-overlay", "power"]),
+]
+WATCHED = set().union(*(c for c, _, _ in COMBOS))
+
+
+def is_pad(dev):
+    keys = dev.capabilities().get(e.EV_KEY, [])
+    return e.BTN_SOUTH in keys and (e.BTN_START in keys or e.BTN_MODE in keys)
+
+
+async def watch(dev, watched):
+    held = set()
+    state = {"since": None}
+    try:
+        async for ev in dev.async_read_loop():
+            if ev.type != e.EV_KEY or ev.code not in WATCHED or ev.value == 2:
+                continue
+            held.add(ev.code) if ev.value else held.discard(ev.code)
+            state["since"] = time.monotonic()
+            for combo, hold, cmd in COMBOS:
+                if held == combo:
+                    asyncio.get_running_loop().call_later(hold, fire, held, combo, hold, cmd, state, state["since"])
+    except OSError:
+        pass  # device unplugged / disconnected
+    finally:
+        watched.discard(dev.path)
+
+
+def fire(held, combo, hold, cmd, state, started):
+    # Still exactly this combo, and nothing pressed or released since it began.
+    if held == combo and state["since"] == started:
+        subprocess.Popen(cmd)
+
+
+async def main():
+    watched = set()
+    sock = os.environ.get("SWAYSOCK", "")
+    while True:  # pick up controllers as they connect
+        if sock and not os.path.exists(sock):
+            return  # our sway session ended
+        for path in evdev.list_devices():
+            if path in watched:
+                continue
+            try:
+                dev = evdev.InputDevice(path)
+            except OSError:
+                continue
+            if is_pad(dev):
+                watched.add(path)
+                asyncio.create_task(watch(dev, watched))
+        await asyncio.sleep(3)
+
+
+asyncio.run(main())

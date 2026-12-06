@@ -1,0 +1,11 @@
+#!/bin/bash
+# Shows a full-screen menu over GeForce NOW: switches sway to workspace 2, runs the menu, then
+# returns to workspace 1 (GFN keeps running). One overlay at a time.
+#   gfn-overlay bt | power
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/gfn-overlay.lock"
+flock -n 9 || exit 0
+case "$1" in bt) app=btmenu.py ;; power) app=powermenu.py ;; *) exit 1 ;; esac
+export SDL_VIDEODRIVER=wayland SDL_VIDEO_WAYLAND_WMCLASS=gfn-overlay
+swaymsg -q workspace 2
+/usr/bin/python3 "/usr/local/lib/gfn/$app"
+swaymsg -q workspace 1

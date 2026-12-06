@@ -1,0 +1,24 @@
+#cloud-config
+# GFN appliance: unattended Ubuntu 26.04 LTS server install. The only screen shown is the
+# storage one, so the target disk is always picked by hand (never the USB stick by accident).
+# Needs wired Ethernet during install (the GeForce NOW Flatpak is downloaded then).
+autoinstall:
+  version: 1
+  interactive-sections: [storage]
+  locale: en_GB.UTF-8
+  keyboard: {layout: gb}
+  timezone: Europe/London
+  identity:
+    hostname: gfn
+    username: gfn
+    realname: GeForce NOW
+    # "gfn" - change after install with passwd
+    password: "$6$gfnboxsalt$NwbUor.ghzKC1AMKk9oEZfkKIzLtPChws.lOZ9rOhXv3SGHhFndchauHbM2002T9cbN2JR5Jv65sYVftSNpx10"
+  ssh: {install-server: true, allow-pw: true}
+  source: {id: ubuntu-server-minimal}
+  updates: security
+  shutdown: reboot
+  late-commands:
+    - cp -a /cdrom/gfn /target/root/gfn
+    - curtin in-target --target=/target -- bash /root/gfn/setup-gfn-box.sh
+    - rm -rf /target/root/gfn

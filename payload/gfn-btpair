@@ -1,0 +1,120 @@
+#!/usr/bin/python3
+"""GFN appliance Bluetooth daemon (root, systemd: gfn-btpair.service).
+
+1. Registers the default pairing agent (NoInputNoOutput, accepts everything) so pairing from
+   the menu or bluetoothctl never needs a PIN prompt.
+2. Fallback for when no controller works: while no gamepad is connected it keeps scanning and
+   pairs + trusts + connects any *gamepad* that appears in pairing mode. Other device types are
+   left for the menu, so neighbours' phones never pair by themselves.
+"""
+import sys
+import dbus
+import dbus.service
+from dbus.mainloop.glib import DBusGMainLoop
+from gi.repository import GLib
+
+sys.path.insert(0, "/usr/local/lib/gfn")
+import gfnbt  # noqa: E402
+
+AGENT_PATH = "/gfn/agent"
+
+
+class Agent(dbus.service.Object):
+    @dbus.service.method("org.bluez.Agent1", in_signature="", out_signature="")
+    def Release(self): pass
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="os", out_signature="")
+    def AuthorizeService(self, device, uuid): pass
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="s")
+    def RequestPinCode(self, device): return "0000"
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="u")
+    def RequestPasskey(self, device): return dbus.UInt32(0)
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="ouq", out_signature="")
+    def DisplayPasskey(self, device, passkey, entered): pass
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="os", out_signature="")
+    def DisplayPinCode(self, device, pincode): pass
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="ou", out_signature="")
+    def RequestConfirmation(self, device, passkey): pass
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="")
+    def RequestAuthorization(self, device): pass
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="", out_signature="")
+    def Cancel(self): pass
+
+
+DBusGMainLoop(set_as_default=True)
+bus = gfnbt.bus()
+agent = Agent(bus, AGENT_PATH)
+mgr = dbus.Interface(bus.get_object(gfnbt.BUS, "/org/bluez"), "org.bluez.AgentManager1")
+mgr.RegisterAgent(AGENT_PATH, "NoInputNoOutput")
+mgr.RequestDefaultAgent(AGENT_PATH)
+print("agent registered", flush=True)
+
+busy = set()     # device paths being paired
+scanning = False
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+def tick():
+    global scanning
+    try:
+        ap = gfnbt.adapter_path(bus)
+        if not ap:
+            return True
+        gfnbt.set_adapter(bus, ap, "Powered", dbus.Boolean(True))
+        devs = gfnbt.devices(bus)
+        have_pad = any(d["kind"] == "gamepad" and d["connected"] for d in devs)
+        adapter = dbus.Interface(bus.get_object(gfnbt.BUS, ap), gfnbt.ADAPTER)
+        if not have_pad and not scanning:
+            adapter.StartDiscovery()
+            scanning = True
+            log("no gamepad connected: scanning")
+        elif have_pad and scanning:
+            adapter.StopDiscovery()
+            scanning = False
+            log("gamepad connected: scan stopped")
+        if not have_pad:
+            for d in devs:
+                if d["kind"] == "gamepad" and not d["paired"] and d["path"] not in busy:
+                    pair_async(d)
+    except dbus.DBusException as e:
+        log("tick:", e)
+        scanning = False
+    return True
+
+
+def pair_async(d):
+    busy.add(d["path"])
+    log("pairing", d["name"], d["mac"])
+    dev = gfnbt.device(bus, d["path"])
+
+    def done(*_):
+        try:
+            gfnbt.trust(bus, d["path"])
+            dev.Connect(reply_handler=lambda: log("connected", d["name"]),
+                        error_handler=lambda e: log("connect:", e), timeout=30)
+        finally:
+            busy.discard(d["path"])
+
+    def failed(e):
+        log("pair failed:", d["name"], e)
+        if "AlreadyExists" in e.get_dbus_name():
+            done()
+        else:
+            busy.discard(d["path"])
+
+    dev.Pair(reply_handler=done, error_handler=failed, timeout=40)
+
+
+GLib.timeout_add_seconds(4, tick)
+tick()
+GLib.MainLoop().run()
