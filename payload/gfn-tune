@@ -1,0 +1,31 @@
+#!/bin/bash
+# Boot-time tuning (root, gfn-tune.service). Safe to re-run.
+# CPU at full speed: no clock ramp-up stutter while decoding. A desktop box, so idle power hardly matters.
+for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance > "$g" 2>/dev/null; done
+for p in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do echo performance > "$p" 2>/dev/null; done
+# Wired network: Energy-Efficient Ethernet off (it adds wake-up latency on some NICs).
+for n in /sys/class/net/*; do
+  i=$(basename "$n"); [ -d "$n/device" ] && [ ! -d "$n/wireless" ] && ethtool --set-eee "$i" eee off 2>/dev/null
+done
+# Wi-Fi: power saving off (it batches packets, which shows up as jitter in a stream).
+for n in /sys/class/net/*; do
+  [ -d "$n/wireless" ] && iw dev "$(basename "$n")" set power_save off 2>/dev/null
+done
+# Bluetooth adapter: no USB autosuspend (controller input lag/dropouts after idle).
+for d in /sys/bus/usb/devices/*; do
+  [ -f "$d/power/control" ] || continue
+  if ls "$d"/*/bluetooth >/dev/null 2>&1 || [ -d "$d/bluetooth" ]; then echo on > "$d/power/control"; fi
+done
+# Wake from sleep: allow USB controllers and the Bluetooth adapter to wake the box (whether a
+# Bluetooth pad really can depends on the adapter).
+for d in /sys/bus/usb/devices/*; do
+  [ -f "$d/power/wakeup" ] || continue
+  if [ -d "$d/bluetooth" ] || ls "$d"/*/bluetooth >/dev/null 2>&1 || grep -qs 09 "$d/bDeviceClass"; then
+    echo enabled > "$d/power/wakeup"
+  fi
+done
+for h in /sys/class/bluetooth/hci*; do
+  p=$(readlink -f "$h/device" 2>/dev/null); while [ -n "$p" ] && [ "$p" != / ]; do
+    [ -f "$p/power/wakeup" ] && echo enabled > "$p/power/wakeup"; p=$(dirname "$p"); done
+done
+exit 0

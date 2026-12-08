@@ -1,5 +1,5 @@
 #!/bin/bash
-# GFN appliance updater (runs as root; the kiosk user may run it via sudo without a password).
+# Cloud Console updater (runs as root; the kiosk user may run it via sudo without a password).
 #   gfn-update code     latest appliance release from GitHub (menus, fixes), applied in place
 #   gfn-update apps     GeForce NOW, Steam, Moonlight, Firefox (Flatpak)
 #   gfn-update system   Ubuntu packages (security fixes, Mesa, kernel)
@@ -7,35 +7,35 @@
 # Prints progress lines; the on-screen Settings menu shows them. Exit status 0 = OK.
 # Writes /run/gfn-reboot-required if a restart is needed to finish.
 set -uo pipefail
-REPO=NickUK12/gfn-appliance
+REPO=NickUK12/cloud-console
 [[ $EUID -eq 0 ]] || exec sudo -n "$0" "$@"
 export DEBIAN_FRONTEND=noninteractive
 installed=$(cat /etc/gfn/version 2>/dev/null || echo 0)
 say() { echo ">> $*"; }
 
 update_code() {
-  say "Appliance: installed version $installed"
+  say "Cloud Console: installed version $installed"
   local json tag url tmp
   json=$(curl -fsSL -m 20 "https://api.github.com/repos/$REPO/releases/latest") || { say "Could not reach GitHub"; return 1; }
   tag=$(python3 -c 'import json,sys;print(json.load(sys.stdin)["tag_name"])' <<<"$json")
   url=$(python3 -c 'import json,sys;print(json.load(sys.stdin)["tarball_url"])' <<<"$json")
   latest=${tag#v}
-  say "Appliance: latest release $latest"
+  say "Cloud Console: latest release $latest"
   if [ "$(printf '%s\n%s\n' "$latest" "$installed" | sort -V | tail -1)" = "$installed" ]; then
-    say "Appliance is up to date"; return 0
+    say "Cloud Console is up to date"; return 0
   fi
   tmp=$(mktemp -d)
   curl -fsSL -m 120 "$url" | tar xz -C "$tmp" --strip-components=1 || { say "Download failed"; return 1; }
-  say "Applying appliance $latest..."
+  say "Applying Cloud Console $latest..."
   GFN_NO_FETCH=1 bash "$tmp/payload/setup-gfn-box.sh" 2>&1 | sed 's/^/   /' | grep -vE '^\s*$' | tail -n +1
   local rc=${PIPESTATUS[0]}
   rm -rf "$tmp"
-  [ "$rc" -eq 0 ] && { say "Appliance updated to $latest (restart to load it)"; touch /run/gfn-reboot-required; } || say "Appliance update failed ($rc)"
+  [ "$rc" -eq 0 ] && { say "Cloud Console updated to $latest (restart to load it)"; touch /run/gfn-reboot-required; } || say "Cloud Console update failed ($rc)"
   return "$rc"
 }
 
 update_apps() {
-  say "Updating apps (GeForce NOW, Steam, Moonlight, Firefox)..."
+  say "Updating apps (GeForce NOW, Steam, Moonlight, Firefox; Boosteroid comes with Ubuntu packages)..."
   flatpak update --system -y --noninteractive 2>&1 | grep -E 'Updating|Nothing to do|Installing|error|Error' | sed 's/^/   /'
   flatpak uninstall --system -y --unused --noninteractive >/dev/null 2>&1
   say "Apps up to date"

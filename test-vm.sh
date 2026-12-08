@@ -8,7 +8,7 @@ DISK=build/iso-work/test-disk.img
 VARS=build/iso-work/OVMF_VARS.fd
 [ -f "$DISK" ] || truncate -s 32G "$DISK"
 [ -f "$VARS" ] || cp /usr/share/edk2/ovmf/OVMF_VARS.fd "$VARS"
-CD=(-cdrom build/gfn-installer.iso -boot d)
+CD=(-cdrom build/cloud-console-installer.iso -boot d)
 [ "${1:-}" = boot ] && CD=()
 exec qemu-system-x86_64 -enable-kvm -machine q35,memory-backend=mem -cpu host -smp 4 -m 4096 \
   -object memory-backend-memfd,id=mem,size=4096M,share=on \

@@ -1,35 +1,82 @@
 #!/bin/bash
 # Keeps the chosen streaming app running on workspace 1, relaunching it whenever it exits.
-# The choice (geforcenow | steam | moonlight) lives in ~/.config/gfn-appliance/app; the system menu
-# (hold the Xbox button) writes it and stops the running app, and this loop starts the new one.
+# The choice (geforcenow | boosteroid | steam | moonlight) lives in ~/.config/gfn-appliance/app; the system menu
+# (hold the Xbox button) or gfn-switch writes it and stops the running app, and this loop starts the new one.
 # Extra flags per app: /etc/gfn/<app>-flags (one line), e.g. --ozone-platform=wayland
-CHOICE="$HOME/.config/gfn-appliance/app"
-mkdir -p "$(dirname "$CHOICE")"
+CFG="$HOME/.config/gfn-appliance"
+CHOICE="$CFG/app"
+SPLASH="$HOME/.cache/gfn-appliance"
+mkdir -p "$CFG" "$SPLASH"
+# Start-up app (Settings): "last" (default) keeps whatever ran last; otherwise always start with this one.
+start=$(cat "$CFG/startup" 2>/dev/null || echo menu)
+[ -n "$start" ] && [ "$start" != last ] && [ "$start" != menu ] && echo "$start" > "$CHOICE"
+# "menu" (the default): start on the main menu and wait until an app is picked (gfn-switch removes
+# the flag). Not on first boot: the setup wizard picks the app then.
+HOMEF="${XDG_RUNTIME_DIR:-/tmp}/gfn-home"
+rm -f "$HOMEF"
+[ "$start" = menu ] && [ -f "$CFG/setup-done" ] && touch "$HOMEF"
+# First boot: the setup wizard (welcome, controller, start-up app, password).
+[ -f "$CFG/setup-done" ] || (sleep 2; /usr/local/bin/gfn-overlay wizard) &
+
+# Loading screen: "Starting <app>" as the wallpaper behind the app until its window covers it.
+splash() {
+  local size f
+  size=$(swaymsg -t get_outputs -r 2>/dev/null | python3 -c 'import json,sys
+o=[x for x in json.load(sys.stdin) if x.get("active")]
+m=o[0]["current_mode"] if o else {}
+print(str(m.get("width",1920))+"x"+str(m.get("height",1080)))' 2>/dev/null || echo 1920x1080)
+  f="$SPLASH/splash-$1-$size.png"
+  [ -s "$f" ] || python3 /usr/local/lib/gfn/splash.py "$1" "$f" "$size" 2>/dev/null
+  [ -s "$f" ] && swaymsg -q "output * bg $f fill"
+}
+
 # Exit with our sway session: otherwise a restarted session leaves this loop running and two
 # copies of the app fight over the screen.
 alive() { [ -S "$SWAYSOCK" ] && swaymsg -q -t get_version 2>/dev/null; }
 while alive; do
+  if [ -f "$HOMEF" ]; then
+    splash home
+    # Keep the menu up until an app is picked (it is relaunched if it closes, e.g. after Sleep).
+    while [ -f "$HOMEF" ] && alive; do
+      pgrep -f "powermenu.py --daemon" >/dev/null || { /usr/local/bin/gfn-overlay power & sleep 3; }
+      sleep 1
+    done
+    continue
+  fi
   app=$(cat "$CHOICE" 2>/dev/null || echo geforcenow)
   case "$app" in
     steam)     id=com.valvesoftware.Steam; DEFAULT_FLAGS="-gamepadui" ;;
     moonlight) id=com.moonlight_stream.Moonlight; DEFAULT_FLAGS="" ;;
+    boosteroid) id=""; DEFAULT_FLAGS="" ;;  # native .deb, not a Flatpak (see below)
     *)         app=geforcenow; id=com.nvidia.geforcenow; DEFAULT_FLAGS="" ;;
   esac
   FLAGS="$DEFAULT_FLAGS $(cat "/etc/gfn/$app-flags" 2>/dev/null || true)"
+  splash "$app"
   echo "[$(date '+%F %T')] starting $app"
+  started=$(date +%s)
+  # nice -5: ahead of everything else on the box (allowed by /etc/security/limits.d/gfn.conf).
   # shellcheck disable=SC2086
-  if [ "$app" = moonlight ]; then
+  if [ "$app" = boosteroid ]; then
+    # Launcher from the .desktop file its .deb installs (the binary's path has changed between versions).
+    bin=$(sed -n 's/^Exec=//p' /usr/share/applications/[Bb]oosteroid*.desktop 2>/dev/null | head -1 | sed 's/ %.*//; s/^"//; s/"$//')
+    if [ -z "$bin" ]; then
+      echo "[$(date '+%F %T')] Boosteroid is not installed: back to GeForce NOW"
+      echo geforcenow > "$CHOICE"; sleep 1; continue
+    fi
+    QT_QPA_PLATFORM="wayland;xcb" nice -n -5 $bin $FLAGS
+  elif [ "$app" = moonlight ]; then
     # Moonlight must decode with VA-API. With RADV's Vulkan video flag set (needed by GeForce NOW)
-    # it tries Vulkan decoding, fails, and drops to software decoding: too slow at 1440p, so
-    # streams disconnect.
+    # it tries Vulkan decoding, fails, and drops to software decoding.
     # Run it through XWayland: on native Wayland its Vulkan renderer sometimes breaks sway's
     # explicit-sync protocol (wp_linux_drm_syncobj "Acquire point set but no buffer attached"),
-    # sway drops the connection and the stream ends back at the app list.
+    # sway drops the connection and the stream ends back at the app list. Under X11 it uses the
+    # VA-API renderer (hardware HEVC decode, confirmed on the 2200G).
     env -u RADV_PERFTEST -u RADV_EXPERIMENTAL SDL_VIDEODRIVER=x11 QT_QPA_PLATFORM=xcb \
-      flatpak run --nosocket=wayland --socket=x11 "$id" $FLAGS
+      nice -n -5 flatpak run --nosocket=wayland --socket=x11 "$id" $FLAGS
   else
-    flatpak run "$id" $FLAGS
+    nice -n -5 flatpak run "$id" $FLAGS
   fi
   echo "[$(date '+%F %T')] $app exited ($?)"
-  sleep 2
+  # Switched or closed on purpose: start the next one straight away. Crashing on launch: back off.
+  if [ $(( $(date +%s) - started )) -lt 10 ]; then sleep 3; else sleep 0.3; fi
 done

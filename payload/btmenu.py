@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""GFN appliance Bluetooth menu: full-screen, TV-sized, driven by controller or keyboard.
+"""Cloud Console Bluetooth menu: full-screen, TV-sized, driven by controller or keyboard.
 
 Up/Down (D-pad, stick, arrows) move. A / Enter selects. B / Esc goes back or closes.
 Launched by /usr/local/bin/gfn-btmenu (which switches sway to workspace 2 and back).

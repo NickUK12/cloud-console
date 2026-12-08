@@ -1,0 +1,20 @@
+#!/bin/bash
+# Switch the kiosk app: gfn-switch geforcenow|boosteroid|moonlight|steam|previous
+# Writes the choice, remembers the one before it (double-tap the Xbox button to go back), and stops
+# the running app; gfn-app-loop starts the new one.
+D="$HOME/.config/gfn-appliance"; mkdir -p "$D"
+cur=$(cat "$D/app" 2>/dev/null || echo geforcenow)
+new=$1
+[ "$new" = previous ] && new=$(cat "$D/previous" 2>/dev/null || echo "")
+case "$new" in geforcenow|boosteroid|moonlight|steam) ;; *) exit 1 ;; esac
+rm -f "${XDG_RUNTIME_DIR:-/tmp}/gfn-home"  # start-up menu: an app was picked, gfn-app-loop goes on
+[ "$new" = "$cur" ] && exit 0
+echo "$cur" > "$D/previous"
+echo "$new" > "$D/app"
+declare -A ID=([geforcenow]=com.nvidia.geforcenow [moonlight]=com.moonlight_stream.Moonlight
+               [steam]=com.valvesoftware.Steam)
+if [ "$cur" = boosteroid ]; then
+  # Boosteroid ignores a polite stop (it keeps running in the background): stop, then force.
+  pkill -x Boosteroid 2>/dev/null; sleep 2; pkill -9 -x Boosteroid 2>/dev/null
+else flatpak kill "${ID[$cur]}" 2>/dev/null; fi
+exit 0

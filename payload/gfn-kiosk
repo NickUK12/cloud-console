@@ -18,7 +18,13 @@ LOG="$HOME/gfn.log"
 [ -f "$LOG" ] && [ "$(stat -c %s "$LOG")" -gt 20000000 ] && : > "$LOG"
 # Clear anything a previous session left behind.
 pkill -f /usr/local/bin/gfn-app-loop; pkill -f /usr/local/bin/gfn-hotkeys
+# Display mode picked in Settings (sway.config includes this file; it must exist).
+mkdir -p "$HOME/.config/gfn-appliance" && touch "$HOME/.config/gfn-appliance/sway-output.conf"
 while true; do
+  # Sway quits at once with no screen attached (TV off at the wall, cable out): wait for one rather
+  # than restarting every second.
+  until grep -qx connected /sys/class/drm/card*-*/status 2>/dev/null; do sleep 3; done
+  rm -f "${XDG_RUNTIME_DIR:-/run/user/$UID}"/sway-ipc.*.sock
   sway -c /etc/gfn/sway.config >> "$LOG" 2>&1
   pkill -f /usr/local/bin/gfn-app-loop; pkill -f /usr/local/bin/gfn-hotkeys
   sleep 1

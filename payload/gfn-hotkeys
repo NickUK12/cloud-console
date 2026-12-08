@@ -1,8 +1,22 @@
 #!/usr/bin/python3
 """Controller hotkeys (hold-to-trigger, so normal taps in games do nothing):
-  View + Menu (Back + Start) held 2 s  -> Bluetooth menu
-  Xbox button held 3 s                 -> system menu: switch GFN/Steam, Bluetooth, power
-                                          (a short press still goes to the app's own menu)
+  View + Menu (Back + Start) held 2 s  -> system menu (works in every app)
+  Xbox button held 3 s                 -> system menu, except in Steam: Steam opens its own menu on
+                                          the Xbox button, so there it is left entirely to Steam
+Also screen sleep: after N idle minutes (~/.config/gfn-appliance/screen-sleep, 0 = never) with no
+button, stick, key or mouse input, the screen turns off; any input turns it back on. Controllers
+count as activity here, which sway's own idle timer can't see.
+
+Also:
+  Xbox button double-tap               -> back to the previous app (not in Steam, same reason)
+  hold View + D-pad up/down            -> volume (with an on-screen notification)
+  notifications                        -> controller connected, battery low, appliance update available
+  TV remote over HDMI-CEC              -> arrows/OK/Back become keyboard keys for the menus
+
+Pointer mode for apps whose menus ignore controllers (Boosteroid): while such an app is focused
+and not streaming, a virtual mouse follows the pad. Left stick / D-pad move, A click, B Escape,
+X right-click, right stick scrolls, Y opens the on-screen keyboard (typed into the selected field).
+Click both sticks (L3 + R3) to turn it off or on, e.g. while playing. The pad still reaches the app.
 
 Runs inside the sway session (started from the sway config), reading /dev/input as the kiosk user
 (member of the input group). It only listens, never grabs, so games still get every button.
@@ -17,10 +31,322 @@ from evdev import ecodes as e
 
 # (buttons held together, seconds, command)
 COMBOS = [
-    (frozenset({e.BTN_SELECT, e.BTN_START}), 2.0, ["/usr/local/bin/gfn-overlay", "bt"]),
+    (frozenset({e.BTN_SELECT, e.BTN_START}), 2.0, ["/usr/local/bin/gfn-overlay", "power"]),
     (frozenset({e.BTN_MODE}), 3.0, ["/usr/local/bin/gfn-overlay", "power"]),
 ]
 WATCHED = set().union(*(c for c, _, _ in COMBOS))
+
+
+SLEEP_CFG = os.path.expanduser("~/.config/gfn-appliance/screen-sleep")
+idle = {"last": time.monotonic(), "off": False}
+
+
+def screen(on):
+    idle["off"] = not on
+    subprocess.Popen(["swaymsg", "output * power " + ("on" if on else "off")], stdout=subprocess.DEVNULL)
+
+
+def activity():
+    idle["last"] = time.monotonic()
+    if idle["off"]:
+        screen(True)
+
+
+# ---- pointer mode
+POINTER_APPS = {"Boosteroid"}  # sway app_id, or X11 class for XWayland apps
+ptr = {"active": False, "ui": None, "axes": {}, "held": set(), "off": False}
+LAYOUT_CFG = os.path.expanduser("~/.config/gfn-appliance/button-layout")  # auto | position
+
+
+def pad_family(dev):
+    """xbox | playstation | nintendo | generic, from the USB/BT vendor id and name.
+    8BitDo pads borrow the id of the mode they're in (X-input = Xbox, Switch = Nintendo)."""
+    v, n = dev.info.vendor, dev.name.lower()
+    if v == 0x045E or "xbox" in n or "x-box" in n:
+        return "xbox"
+    if v == 0x054C or "dualsense" in n or "dualshock" in n or "wireless controller" == n:
+        return "playstation"
+    if v == 0x057E or "nintendo" in n or "pro controller" in n or "joy-con" in n:
+        return "nintendo"
+    return "generic"
+
+
+def pad_roles(dev):
+    """Codes of the face buttons by role. Xbox drivers (xpad, hid-microsoft) send X as BTN_NORTH
+    and Y as BTN_WEST (checked on the box); hid-playstation / hid-nintendo follow the kernel's
+    positional spec (left = WEST, top = NORTH). Nintendo pads confirm with the right button (A)
+    unless Settings > Controllers says "by position"."""
+    fam = pad_family(dev)
+    left, top = (e.BTN_NORTH, e.BTN_WEST) if fam == "xbox" else (e.BTN_WEST, e.BTN_NORTH)
+    try:
+        layout = open(LAYOUT_CFG).read().strip()
+    except OSError:
+        layout = "auto"
+    confirm, back = (e.BTN_EAST, e.BTN_SOUTH) if fam == "nintendo" and layout == "auto" else (e.BTN_SOUTH, e.BTN_EAST)
+    return {"top": top, "map": {confirm: e.BTN_LEFT, left: e.BTN_RIGHT, back: e.KEY_ESC}}
+
+
+def uinput():
+    if ptr["ui"] is None:
+        try:
+            ptr["ui"] = evdev.UInput({e.EV_REL: [e.REL_X, e.REL_Y, e.REL_WHEEL, e.REL_HWHEEL],
+                                      e.EV_KEY: [e.BTN_LEFT, e.BTN_RIGHT, e.BTN_MIDDLE, e.KEY_ESC]},
+                                     name="gfn-pad-pointer")
+        except Exception as err:  # no /dev/uinput access: pointer mode off
+            print("gfn-hotkeys: pointer mode unavailable:", err, flush=True)
+            ptr["ui"] = False
+    return ptr["ui"]
+
+
+def focused():
+    import json
+    try:
+        tree = json.loads(subprocess.run(["swaymsg", "-t", "get_tree", "-r"], capture_output=True,
+                                         text=True, timeout=2).stdout)
+    except Exception:
+        return None, ""
+    stack = [tree]
+    while stack:
+        n = stack.pop()
+        if n.get("focused"):
+            return n.get("app_id") or (n.get("window_properties") or {}).get("class"), n.get("name") or ""
+        stack += n.get("nodes", []) + n.get("floating_nodes", [])
+    return None, ""
+
+
+def streaming(title):
+    t = title.lower()
+    return ("streaming" in t or "streamwindow" in t) and "settings" not in t and "einstellungen" not in t
+
+
+async def pointer_mode():
+    if not POINTER_APPS:
+        return  # nothing needs it: don't ask sway for the window tree twice a second
+    choice = os.path.expanduser("~/.config/gfn-appliance/app")
+    while True:
+        try:
+            cur = open(choice).read().strip()
+        except OSError:
+            cur = ""
+        if cur != "boosteroid":  # only ask sway for the window tree while a pointer app is in use
+            app, title = None, ""
+        else:
+            app, title = await asyncio.to_thread(focused)
+        active = app in POINTER_APPS and not streaming(title) and not ptr["off"]
+        if active != ptr["active"]:
+            ptr["active"] = active
+            ui = ptr["ui"]
+            if not active and ui:  # let go of anything still pressed
+                for k in list(ptr["held"]):
+                    ui.write(e.EV_KEY, k, 0)
+                ptr["held"].clear()
+                ui.syn()
+        await asyncio.sleep(0.7)
+
+
+async def pointer_tick():
+    if not POINTER_APPS:
+        return
+    rest = {}
+    while True:
+        if not ptr["active"]:
+            await asyncio.sleep(0.5)  # idle: no 60 Hz wake-ups
+            continue
+        await asyncio.sleep(1 / 60)
+        a = ptr["axes"]
+        dx = a.get(e.ABS_X, 0) + a.get(e.ABS_HAT0X, 0)
+        dy = a.get(e.ABS_Y, 0) + a.get(e.ABS_HAT0Y, 0)
+        sx, sy = a.get(e.ABS_RX, 0), a.get(e.ABS_RY, 0)
+        if not (dx or dy or sx or sy):
+            continue
+        ui = uinput()
+        if not ui:
+            continue
+
+        def amount(v, speed, key):  # curve for fine control, carry fractions between ticks
+            f = (abs(v) ** 2) * speed * (1 if v > 0 else -1) + rest.get(key, 0)
+            rest[key] = f - int(f)
+            return int(f)
+        mx, my = amount(dx, 22, "x"), amount(dy, 22, "y")
+        if mx:
+            ui.write(e.EV_REL, e.REL_X, mx)
+        if my:
+            ui.write(e.EV_REL, e.REL_Y, my)
+        wy, wx = amount(-sy, 0.25, "wy"), amount(sx, 0.25, "wx")
+        if wy:
+            ui.write(e.EV_REL, e.REL_WHEEL, wy)
+        if wx:
+            ui.write(e.EV_REL, e.REL_HWHEEL, wx)
+        ui.syn()
+
+
+def pointer_toggle():
+    ptr["off"] = not ptr["off"]
+    notify("🎮 Controller mouse " + ("off (L3 + R3 turns it back on)" if ptr["off"] else "on"), key="ptr")
+
+
+def pointer_event(ev, norm, roles):
+    BTN_MAP = roles["map"]
+    if ev.type == e.EV_KEY and ev.code == roles["top"] and ev.value == 1 and ptr["active"]:
+        # Y: on-screen keyboard; the text is typed into whatever field is selected.
+        subprocess.Popen(["/usr/local/bin/gfn-overlay", "osk"])
+        return
+    if ev.type == e.EV_ABS and ev.code in norm:
+        centre, half, dead = norm[ev.code]
+        v = (ev.value - centre) / half if half else 0
+        ptr["axes"][ev.code] = 0 if abs(v) < dead else max(-1.0, min(1.0, v))
+    elif ev.type == e.EV_KEY and ev.code in BTN_MAP and ev.value != 2:
+        out = BTN_MAP[ev.code]
+        if ptr["active"] or (not ev.value and out in ptr["held"]):
+            ui = uinput()
+            if ui:
+                ui.write(e.EV_KEY, out, ev.value)
+                ui.syn()
+                ptr["held"].add(out) if ev.value else ptr["held"].discard(out)
+
+
+# ---- notifications (mako; layer=overlay so they show over full-screen apps)
+notify_ids = {}
+
+
+def notify(text, key=None, urgent=False):
+    def run():
+        cmd = ["notify-send", "-a", "gfn", "-p"] + (["-u", "critical"] if urgent else [])
+        if key and key in notify_ids:
+            cmd += ["-r", notify_ids[key]]
+        try:
+            out = subprocess.run(cmd + [text], capture_output=True, text=True, timeout=3).stdout.strip()
+            if key and out.isdigit():
+                notify_ids[key] = out
+        except Exception:
+            pass
+    import threading
+    threading.Thread(target=run, daemon=True).start()
+
+
+async def battery_watch():
+    """Warn once per controller when its battery drops to 15% (and again at 5%)."""
+    warned = {}
+    while True:
+        await asyncio.sleep(60)
+        try:
+            levels = await asyncio.to_thread(batteries)
+        except Exception:
+            continue
+        for name, pct in levels:
+            for level in (15, 5):
+                if pct <= level and warned.get(name, 101) > level:
+                    notify(f"🎮 {name}: battery low ({pct}%)", urgent=level == 5)
+                    warned[name] = level
+            if pct > 30:
+                warned.pop(name, None)
+
+
+bus = {}
+
+
+def batteries():
+    # BlueZ Battery1 over D-Bus, in-process (used to start a new python3 every minute).
+    import dbus
+    if "b" not in bus:
+        bus["b"] = dbus.SystemBus()
+    b = bus["b"]
+    if not b.name_has_owner("org.bluez"):
+        return []
+    om = dbus.Interface(b.get_object("org.bluez", "/"), "org.freedesktop.DBus.ObjectManager")
+    out = []
+    for _, i in om.GetManagedObjects(timeout=5).items():
+        d, bat = i.get("org.bluez.Device1"), i.get("org.bluez.Battery1")
+        if d and bat and d.get("Connected"):
+            out.append((str(d.get("Alias", "Controller")), int(bat["Percentage"])))
+    return out
+
+
+async def update_watch():
+    """Once a day: tell the user when a newer appliance release is on GitHub."""
+    import json
+    import urllib.request
+    await asyncio.sleep(120)
+    while True:
+        try:
+            ver = open("/etc/gfn/version").read().strip()
+
+            def get():
+                req = urllib.request.Request("https://api.github.com/repos/NickUK12/cloud-console/releases/latest",
+                                             headers={"User-Agent": "cloud-console"})
+                return json.load(urllib.request.urlopen(req, timeout=10))["tag_name"].lstrip("v")
+            tag = await asyncio.to_thread(get)
+            num = lambda v: [int(x) for x in v.split(".") if x.isdigit()]  # noqa: E731
+            if num(tag) > num(ver):
+                notify(f"Update {tag} available: Menu › Settings › Check for updates")
+        except Exception:
+            pass
+        await asyncio.sleep(86400)
+
+
+# ---- double-tap Xbox button, View + D-pad volume, TV remote
+taps = {"last": 0.0}
+
+
+def in_steam():
+    try:
+        return open(os.path.expanduser("~/.config/gfn-appliance/app")).read().strip() == "steam"
+    except OSError:
+        return False
+
+
+def mode_tap():
+    if in_steam():
+        return
+    now = time.monotonic()
+    if now - taps["last"] < 0.45:
+        taps["last"] = 0.0
+        subprocess.Popen(["/usr/local/bin/gfn-switch", "previous"])
+        notify("Switching to the previous app", key="switch")
+    else:
+        taps["last"] = now
+
+
+def volume(step):
+    subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
+    subprocess.run(["wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", f"5%{'+' if step > 0 else '-'}"])
+    out = subprocess.run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], capture_output=True, text=True).stdout
+    try:
+        pct = round(float(out.split()[1]) * 100)
+        notify(f"Volume {'■' * (pct // 10)}{'□' * (10 - pct // 10)}  {pct}%", key="volume")
+    except (IndexError, ValueError):
+        pass
+
+
+# CEC remote (kernel rc-cec keymap) -> keys the menus and apps understand.
+REMOTE = {e.KEY_SELECT: e.KEY_ENTER, e.KEY_OK: e.KEY_ENTER, e.KEY_EXIT: e.KEY_ESC, e.KEY_BACK: e.KEY_ESC,
+          e.KEY_UP: e.KEY_UP, e.KEY_DOWN: e.KEY_DOWN, e.KEY_LEFT: e.KEY_LEFT, e.KEY_RIGHT: e.KEY_RIGHT}
+remote_ui = {"ui": None}
+
+
+def remote_key(code, value):
+    if code in (e.KEY_ROOT_MENU, e.KEY_MENU, e.KEY_HOME) and value == 1:
+        subprocess.Popen(["/usr/local/bin/gfn-overlay", "power"])
+        return
+    if code not in REMOTE:
+        return
+    if remote_ui["ui"] is None:
+        try:
+            remote_ui["ui"] = evdev.UInput({e.EV_KEY: sorted(set(REMOTE.values()))}, name="gfn-remote-keys")
+        except Exception:
+            remote_ui["ui"] = False
+    if remote_ui["ui"]:
+        remote_ui["ui"].write(e.EV_KEY, REMOTE[code], value)
+        remote_ui["ui"].syn()
+
+
+def is_remote(dev):
+    return "cec" in (dev.name or "").lower() or "pulse" in (dev.name or "").lower()
+
+
+def is_input(dev):
+    caps = dev.capabilities()
+    return e.EV_KEY in caps or e.EV_REL in caps
 
 
 def is_pad(dev):
@@ -28,12 +354,46 @@ def is_pad(dev):
     return e.BTN_SOUTH in keys and (e.BTN_START in keys or e.BTN_MODE in keys)
 
 
-async def watch(dev, watched):
+async def watch(dev, watched, pad, remote=False):
     held = set()
     state = {"since": None}
+    # Stick axes count as activity only well away from centre (drift would keep the screen on).
+    big = {}
+    for code, info in dict(dev.capabilities(absinfo=True).get(e.EV_ABS, [])).items():
+        span = info.max - info.min
+        big[code] = ((info.max + info.min) / 2, span * 0.3)
+    norm, roles = {}, (pad_roles(dev) if pad else None)
+    if pad:
+        for code, info in dict(dev.capabilities(absinfo=True).get(e.EV_ABS, [])).items():
+            if code in (e.ABS_X, e.ABS_Y, e.ABS_RX, e.ABS_RY, e.ABS_HAT0X, e.ABS_HAT0Y):
+                hat = code in (e.ABS_HAT0X, e.ABS_HAT0Y)
+                norm[code] = ((info.max + info.min) / 2, (info.max - info.min) / 2, 0.5 if hat else 0.15)
     try:
         async for ev in dev.async_read_loop():
-            if ev.type != e.EV_KEY or ev.code not in WATCHED or ev.value == 2:
+            if ev.type in (e.EV_KEY, e.EV_REL):
+                activity()
+            elif ev.type == e.EV_ABS and ev.code in big and abs(ev.value - big[ev.code][0]) > big[ev.code][1]:
+                activity()
+            if pad:
+                if ev.type == e.EV_KEY and ev.value == 1 and ev.code == e.BTN_MODE:
+                    roles = pad_roles(dev)  # pick up a changed button-layout setting
+                pointer_event(ev, norm, roles)
+                if ev.type == e.EV_KEY and ev.code == e.BTN_MODE and ev.value == 1:
+                    taps["down"] = time.monotonic()
+                elif ev.type == e.EV_KEY and ev.code == e.BTN_MODE and ev.value == 0:
+                    if time.monotonic() - taps.get("down", 0) < 0.35:  # a tap, not the 3 s hold
+                        mode_tap()
+                if ev.type == e.EV_KEY and ev.code == e.BTN_SELECT and ev.value != 2:
+                    state["view"] = bool(ev.value)
+                if ev.type == e.EV_KEY and ev.code in (e.BTN_THUMBL, e.BTN_THUMBR) and ev.value != 2:
+                    state[ev.code] = bool(ev.value)
+                    if ev.value and state.get(e.BTN_THUMBL) and state.get(e.BTN_THUMBR):
+                        pointer_toggle()
+                if ev.type == e.EV_ABS and ev.code == e.ABS_HAT0Y and ev.value and state.get("view"):
+                    await asyncio.to_thread(volume, -ev.value)
+            elif remote and ev.type == e.EV_KEY:
+                remote_key(ev.code, ev.value)
+            if not pad or ev.type != e.EV_KEY or ev.code not in WATCHED or ev.value == 2:
                 continue
             held.add(ev.code) if ev.value else held.discard(ev.code)
             state["since"] = time.monotonic()
@@ -49,11 +409,17 @@ async def watch(dev, watched):
 def fire(held, combo, hold, cmd, state, started):
     # Still exactly this combo, and nothing pressed or released since it began.
     if held == combo and state["since"] == started:
+        if combo == {e.BTN_MODE} and in_steam():
+            return
         subprocess.Popen(cmd)
 
 
 async def main():
     watched = set()
+    asyncio.create_task(pointer_mode())
+    asyncio.create_task(pointer_tick())
+    asyncio.create_task(battery_watch())
+    asyncio.create_task(update_watch())
     sock = os.environ.get("SWAYSOCK", "")
     while True:  # pick up controllers as they connect
         if sock and not os.path.exists(sock):
@@ -65,10 +431,29 @@ async def main():
                 dev = evdev.InputDevice(path)
             except OSError:
                 continue
-            if is_pad(dev):
+            if dev.name == "gfn-pad-pointer":
+                dev.close()
+                continue
+            if dev.name in ("gfn-remote-keys",):
+                dev.close()
+                continue
+            if is_input(dev):
                 watched.add(path)
-                asyncio.create_task(watch(dev, watched))
+                if is_pad(dev) and started_at + 10 < time.monotonic():
+                    notify(f"🎮 Connected: {dev.name}", key="pad-" + dev.name)
+                asyncio.create_task(watch(dev, watched, is_pad(dev), is_remote(dev)))
+            else:
+                dev.close()
+        try:
+            mins = int(open(SLEEP_CFG).read().strip() or 0)
+        except (OSError, ValueError):
+            mins = 0
+        if mins > 0 and not idle["off"] and time.monotonic() - idle["last"] > mins * 60:
+            screen(False)
+        elif mins == 0 and idle["off"]:
+            screen(True)
         await asyncio.sleep(3)
 
 
+started_at = time.monotonic()  # no "connected" notifications for pads already there at start
 asyncio.run(main())

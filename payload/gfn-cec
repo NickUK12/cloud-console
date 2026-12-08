@@ -1,0 +1,22 @@
+#!/bin/bash
+# HDMI-CEC with a Pulse-Eight USB-CEC adapter (the 2200G's own HDMI can't do CEC).
+#   gfn-cec start   attach the adapter, announce the box, switch the TV on and to this input
+#   gfn-cec stop    put the TV in standby (on shutdown)
+# The kernel then delivers TV-remote buttons as an input device; gfn-hotkeys turns them into keys.
+dev=$(ls /dev/serial/by-id/*Pulse-Eight* 2>/dev/null | head -1)
+case "$1" in
+  start)
+    [ -n "$dev" ] || exit 0
+    if [ ! -e /dev/cec0 ]; then
+      inputattach --daemon --pulse8-cec "$dev"
+      for _ in $(seq 10); do [ -e /dev/cec0 ] && break; sleep 0.5; done
+    fi
+    cec-ctl -d /dev/cec0 --playback --osd-name "Game Box" --vendor-id 0x000c03 >/dev/null
+    cec-ctl -d /dev/cec0 --to 0 --image-view-on >/dev/null
+    cec-ctl -d /dev/cec0 --to 15 --active-source phys-addr="$(cec-ctl -d /dev/cec0 | awk '/Physical Address/{print $NF; exit}')" >/dev/null
+    ;;
+  stop)
+    [ -e /dev/cec0 ] && cec-ctl -d /dev/cec0 --to 0 --standby >/dev/null
+    ;;
+esac
+exit 0

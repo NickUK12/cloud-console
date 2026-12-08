@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Build build/gfn-installer.iso: Ubuntu 26.04 LTS live-server + autoinstall + GFN appliance scripts.
+# Build build/cloud-console-installer.iso: Ubuntu 26.04 LTS live-server + autoinstall + Cloud Console scripts.
 # ISO surgery runs in a debian:trixie container (podman), so no host tooling is needed.
 set -euo pipefail
 cd "$(dirname "$0")"
 
 WORK=build/iso-work
-OUT=build/gfn-installer.iso
+OUT=build/cloud-console-installer.iso
 MIRROR=https://releases.ubuntu.com/26.04
 mkdir -p "$WORK"
 
@@ -29,7 +29,7 @@ podman run --rm -v "$PWD/$WORK:/w:Z" -e ISO="$ISO_NAME" docker.io/library/debian
   chmod u+w x/grub.cfg
   # UEFI and BIOS both boot GRUB on Ubuntu ISOs: default straight into the autoinstall after 3s.
   { echo "set default=0"; echo "set timeout=3"
-    echo "menuentry \"Install GeForce NOW appliance (you pick the disk)\" {"
+    echo "menuentry \"Install Cloud Console (you pick the disk)\" {"
     echo "  set gfxpayload=keep"
     echo "  linux /casper/vmlinuz quiet autoinstall \"ds=nocloud;s=/cdrom/autoinstall/\" ---"
     echo "  initrd /casper/initrd"; echo "}"

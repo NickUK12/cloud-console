@@ -1,11 +1,34 @@
 #!/bin/bash
-# Shows a full-screen menu over GeForce NOW: switches sway to workspace 2, runs the menu, then
-# returns to workspace 1 (GFN keeps running). One overlay at a time.
-#   gfn-overlay bt | power
-exec 9>"${XDG_RUNTIME_DIR:-/tmp}/gfn-overlay.lock"
-flock -n 9 || exit 0
-case "$1" in bt) app=btmenu.py ;; power) app=powermenu.py ;; *) exit 1 ;; esac
+# Shows a full-screen menu over the running app: switches sway to workspace 2, runs the menu, then
+# returns to workspace 1 (the app keeps running). One overlay at a time.
+#   gfn-overlay bt | power | wizard | osk
+# osk: on-screen keyboard; on Done the text is typed into the app's selected field (gfn-type).
+# The system menu (power) stays loaded after its first use, hidden on workspace 2: later opens only
+# tell it to show itself (through a FIFO), so it appears instantly instead of re-loading pygame.
+R="${XDG_RUNTIME_DIR:-/tmp}"
 export SDL_VIDEODRIVER=wayland SDL_VIDEO_WAYLAND_WMCLASS=gfn-overlay
+if [ "$1" = power ] && [ -p "$R/gfn-menu.fifo" ] && pgrep -f -- "powermenu.py --daemon" >/dev/null; then
+  swaymsg -q workspace 2
+  timeout 2 sh -c "echo show > '$R/gfn-menu.fifo'" && exit 0
+fi
+# The resident menu has its own lock, so the Bluetooth menu (F12) can still open while it's loaded.
+lock=gfn-overlay.lock; [ "$1" = power ] && lock=gfn-menu.lock
+exec 9>"$R/$lock"
+flock -n 9 || exit 0
+args=()
+case "$1" in
+  bt) app=btmenu.py ;;
+  power) app=powermenu.py; args=(--daemon) ;;
+  wizard) app=powermenu.py; args=(--wizard) ;;
+  osk) app=powermenu.py; args=(--osk); rm -f "$R/gfn-osk.txt" ;;
+  *) exit 1 ;;
+esac
 swaymsg -q workspace 2
-/usr/bin/python3 "/usr/local/lib/gfn/$app"
+/usr/bin/python3 "/usr/local/lib/gfn/$app" "${args[@]}"
+[ "$1" = power ] && rm -f "$R/gfn-menu.fifo"
 swaymsg -q workspace 1
+if [ "$1" = osk ] && [ -f "$R/gfn-osk.txt" ]; then
+  sleep 0.4  # let the app's window take focus back first
+  /usr/local/bin/gfn-type < "$R/gfn-osk.txt"
+  rm -f "$R/gfn-osk.txt"
+fi

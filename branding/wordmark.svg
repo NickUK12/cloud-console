@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="620" height="260" viewBox="0 0 620 260">
+<rect width="620" height="260" fill="#0d1016"/>
+<image x="40" y="40" width="180" height="180" xlink:href="logo.svg"/>
+<text x="245" y="128" font-family="Inter Display" font-weight="700" font-size="58" letter-spacing="10" fill="#EBEEF2">CLOUD</text>
+<text x="245" y="182" font-family="Inter Display" font-weight="300" font-size="40" letter-spacing="17" fill="#8C929C">CONSOLE</text>
+</svg>

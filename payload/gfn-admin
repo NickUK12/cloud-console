@@ -1,0 +1,204 @@
+#!/bin/bash
+# Root jobs for the on-screen system menu. The kiosk user may run this (and only this, plus
+# gfn-update) through sudo without a password.
+#   gfn-admin wifi-list              scan; prints "CONNECTED<TAB>ssid" then "ssid<TAB>security<TAB>signal"
+#   gfn-admin wifi-connect SSID      passphrase on stdin (empty line for open networks)
+#   gfn-admin logs                   support bundle onto the first USB stick
+#   gfn-admin set-password           new password for the gfn user on stdin
+#   gfn-admin factory-reset          sign out of everything, forget devices, restart
+#   gfn-admin disks                  extra disks as JSON (never the system disk)
+#   gfn-admin disk-setup PART        mount a partition at /mnt/games-* at every boot, for Steam
+#   gfn-admin disk-format DISK       erase a whole disk: one ext4 partition "Games", then set up
+#   gfn-admin disk-remove PART       stop using: unmount and drop it from the boot list
+set -uo pipefail
+[ "$EUID" -eq 0 ] || exec sudo -n "$0" "$@"
+U=gfn
+H=/home/$U
+
+wifi_dev() { for d in /sys/class/net/*; do [ -d "$d/wireless" ] && { basename "$d"; return 0; }; done; return 1; }
+nocolor() { sed -r 's/\x1b\[[0-9;]*m//g'; }
+
+# ---- disks
+FSTAB_TAG="# gfn-games"
+sys_disks() {  # every whole disk holding something the system runs from
+  for m in / /boot /boot/efi /home; do
+    s=$(findmnt -no SOURCE "$m" 2>/dev/null) || continue
+    lsblk -sprno NAME,TYPE "$s" 2>/dev/null | awk '$2=="disk"{print $1}'
+  done | sort -u
+}
+is_sys() {  # $1 = disk or partition path
+  local d; d=$(lsblk -sprno NAME,TYPE "$1" 2>/dev/null | awk '$2=="disk"{print $1; exit}')
+  [ -z "$d" ] && return 0
+  sys_disks | grep -qx "$d"
+}
+mount_dir() {  # /mnt/games-<label or short uuid>
+  local label uuid n
+  label=$(lsblk -no LABEL "$1" | head -1 | tr -cd 'A-Za-z0-9_-' | cut -c1-24)
+  uuid=$(lsblk -no UUID "$1" | head -1)
+  n=${label:-${uuid:0:8}}
+  echo "/mnt/games-${n:-disk}"
+}
+
+case "${1:-}" in
+  disks)
+    python3 - "$(sys_disks | tr '\n' ' ')" <<'PY'
+import json, os, subprocess, sys
+sysd = set(sys.argv[1].split())
+tree = json.loads(subprocess.run(["lsblk", "-Jpbo", "NAME,TYPE,SIZE,FSTYPE,LABEL,UUID,MODEL,TRAN,ROTA,MOUNTPOINT,FSAVAIL,FSUSED,RM"],
+                                 capture_output=True, text=True).stdout)
+fstab = open("/etc/fstab").read()
+out = []
+for d in tree.get("blockdevices", []):
+    if d["type"] != "disk" or d["name"] in sysd or d["name"].startswith(("/dev/loop", "/dev/zram", "/dev/sr")):
+        continue
+    kind = "USB" if d.get("tran") == "usb" else "NVMe SSD" if d.get("tran") == "nvme" else \
+        ("HDD" if str(d.get("rota")).lower() in ("1", "true") else "SSD")
+    parts = [c for c in d.get("children", []) if c["type"] == "part"] or ([d] if d.get("fstype") else [])
+    out.append({"disk": d["name"], "model": (d.get("model") or "").strip(), "size": d["size"], "kind": kind,
+                "parts": [{"path": c["name"], "size": c["size"], "fstype": c.get("fstype") or "",
+                           "label": c.get("label") or "", "mount": c.get("mountpoint") or "",
+                           "free": c.get("fsavail"), "used": c.get("fsused"),
+                           "managed": bool(c.get("uuid")) and f"UUID={c['uuid']} " in fstab} for c in parts]})
+print(json.dumps(out))
+PY
+    ;;
+  disk-setup)
+    part=${2:?partition}
+    is_sys "$part" && { echo ">> That is the system disk: not touching it"; exit 1; }
+    fs=$(lsblk -no FSTYPE "$part" | head -1); uuid=$(lsblk -no UUID "$part" | head -1)
+    [ -n "$uuid" ] || { echo ">> No file system on $part: format it first"; exit 1; }
+    case "$fs" in
+      ext4|btrfs|xfs) opts="defaults,noatime,nofail,x-systemd.device-timeout=10s"; type=$fs ;;
+      ntfs|ntfs3) type=ntfs3
+         opts="uid=$(id -u $U),gid=$(id -g $U),windows_names,noatime,nofail,x-systemd.device-timeout=10s"
+         echo ">> NTFS works, but some Proton games fail on it. Formatting (ext4) is more reliable." ;;
+      exfat|vfat) echo ">> $fs can't hold Steam games (no Linux permissions). Format the disk for games instead."; exit 1 ;;
+      *) echo ">> Unknown file system '$fs'. Format the disk for games instead."; exit 1 ;;
+    esac
+    cur=$(lsblk -no MOUNTPOINT "$part" | head -1)
+    [ -n "$cur" ] && { umount "$part" || { echo ">> $part is busy"; exit 1; }; }
+    dir=$(mount_dir "$part")
+    mkdir -p "$dir"
+    sed -i "\|^UUID=$uuid |d" /etc/fstab
+    echo "UUID=$uuid $dir $type $opts 0 0 $FSTAB_TAG" >> /etc/fstab
+    systemctl daemon-reload
+    echo ">> Mounting at $dir"
+    mount "$dir" || { echo ">> Could not mount $part"; sed -i "\|^UUID=$uuid |d" /etc/fstab; exit 1; }
+    case "$type" in ext4|btrfs|xfs) chown $U:$U "$dir" ;; esac
+    df -h --output=avail "$dir" | tail -1 | sed 's/^ */>> Ready: /; s/$/ free. Steam: Settings > Storage > Add drive/'
+    ;;
+  disk-format)
+    disk=${2:?disk}
+    [ "$(lsblk -dno TYPE "$disk")" = disk ] || { echo ">> $disk is not a whole disk"; exit 1; }
+    is_sys "$disk" && { echo ">> That is the system disk: not touching it"; exit 1; }
+    echo ">> Erasing $disk ($(lsblk -dno SIZE,MODEL "$disk" | xargs))"
+    for p in $(lsblk -lnpo NAME "$disk" | tail -n +2); do
+      uuid=$(lsblk -no UUID "$p" | head -1); [ -n "$uuid" ] && sed -i "\|^UUID=$uuid |d" /etc/fstab
+      umount "$p" 2>/dev/null
+    done
+    systemctl daemon-reload
+    wipefs -aq "$disk" || { echo ">> Could not erase $disk (in use?)"; exit 1; }
+    echo ">> Creating one partition"
+    printf 'label: gpt\n,,L\n' | sfdisk -q "$disk" || { echo ">> Partitioning failed"; exit 1; }
+    udevadm settle; sleep 1
+    part=$(lsblk -lnpo NAME,TYPE "$disk" | awk '$2=="part"{print $1; exit}')
+    echo ">> Formatting $part as ext4 (a minute or two for large disks)"
+    mkfs.ext4 -q -F -L Games -m 0 -E lazy_itable_init=1 "$part" || { echo ">> Formatting failed"; exit 1; }
+    udevadm settle
+    exec "$0" disk-setup "$part"
+    ;;
+  disk-remove)
+    part=${2:?partition}
+    uuid=$(lsblk -no UUID "$part" | head -1)
+    dir=$(lsblk -no MOUNTPOINT "$part" | head -1)
+    if [ -n "$dir" ]; then umount "$part" || { echo ">> Still in use: close Steam first (switch to another app)"; exit 1; }; fi
+    [ -n "$uuid" ] && sed -i "\|^UUID=$uuid |d" /etc/fstab
+    systemctl daemon-reload
+    [ -n "$dir" ] && rmdir "$dir" 2>/dev/null
+    echo ">> Stopped using it. You can unplug it now. Games on it stay there for later."
+    ;;
+  wifi-list)
+    dev=$(wifi_dev) || { echo NODEV; exit 0; }
+    systemctl is-active -q iwd || { systemctl start iwd; sleep 2; }
+    iwctl station "$dev" scan >/dev/null 2>&1; sleep 4
+    con=$(iwctl station "$dev" show | nocolor | awk -F'  +' '/Connected network/{print $3}')
+    printf 'CONNECTED\t%s\n' "$con"
+    iwctl station "$dev" get-networks | nocolor | awk 'f>=2 && NF {print} /^-{10,}/ {f++}' |
+      sed -E 's/^\s*>?\s*//; s/\s{2,}/\t/g; s/\t$//'
+    ;;
+  wifi-connect)
+    dev=$(wifi_dev) || { echo ">> No Wi-Fi adapter"; exit 1; }
+    ssid=${2:?ssid}
+    IFS= read -r pass || true
+    systemctl is-active -q iwd || { systemctl start iwd; sleep 2; }
+    echo ">> Connecting to $ssid"
+    if [ -n "$pass" ]; then iwctl --passphrase "$pass" station "$dev" connect "$ssid"
+    else iwctl station "$dev" connect "$ssid"; fi
+    rc=$?
+    for _ in 1 2 3 4 5 6 7 8; do
+      ip=$(ip -4 -o addr show "$dev" | awk '{print $4}' | head -1)
+      [ -n "$ip" ] && break; sleep 1
+    done
+    if [ $rc -eq 0 ] && [ -n "$ip" ]; then echo ">> Connected: $ip"
+    else echo ">> Could not connect (wrong password, or out of range)"; exit 1; fi
+    ;;
+  logs)
+    part=""
+    for disk in $(lsblk -dpno NAME,TRAN | awk '$2=="usb"{print $1}'); do
+      part=$(lsblk -pno NAME,TYPE,FSTYPE "$disk" | awk '$2=="part" && $3 ~ /vfat|exfat|ntfs|ext4/ {print $1; exit}')
+      [ -z "$part" ] && [ -n "$(lsblk -dno FSTYPE "$disk")" ] && part=$disk
+      [ -n "$part" ] && break
+    done
+    [ -n "$part" ] || { echo ">> No USB stick found. Plug one in (FAT32, exFAT or NTFS) and try again."; exit 1; }
+    echo ">> Collecting logs"
+    tmp=$(mktemp -d); d="$tmp/gfn-logs"; mkdir -p "$d"
+    tail -c 10000000 "$H/gfn.log" > "$d/gfn.log" 2>/dev/null
+    journalctl -b --no-pager | tail -n 30000 > "$d/journal-this-boot.txt"
+    journalctl -b -1 --no-pager 2>/dev/null | tail -n 10000 > "$d/journal-previous-boot.txt"
+    dmesg > "$d/dmesg.txt" 2>&1
+    { cat /etc/gfn/version; cat /etc/os-release; uname -a; lspci -nnk; lsusb; ip addr; ip route
+      flatpak list; bluetoothctl devices; } > "$d/system.txt" 2>&1
+    runuser -u $U -- env XDG_RUNTIME_DIR=/run/user/$(id -u $U) wpctl status > "$d/audio.txt" 2>&1
+    find "$H/.var/app" -name '*.log' -size -20M -mtime -3 2>/dev/null | while read -r f; do
+      cp "$f" "$d/$(echo "${f#$H/.var/app/}" | tr / _)"; done
+    mnt=$(lsblk -no MOUNTPOINT "$part" | head -1); mounted=""
+    if [ -z "$mnt" ]; then
+      mnt=/mnt/gfn-usb; mkdir -p $mnt
+      mount "$part" $mnt 2>/dev/null || mount -t ntfs3 "$part" $mnt || { echo ">> Could not open the USB stick"; exit 1; }
+      mounted=1
+    fi
+    name="gfn-logs-$(hostname)-$(date +%Y%m%d-%H%M).tar.gz"
+    echo ">> Writing $name"
+    tar czf "$mnt/$name" -C "$tmp" gfn-logs && sync
+    rc=$?
+    [ -n "$mounted" ] && umount $mnt
+    rm -rf "$tmp"
+    [ $rc -eq 0 ] && echo ">> Saved. You can unplug the stick." || { echo ">> Writing to the stick failed"; exit 1; }
+    ;;
+  set-password)
+    IFS= read -r pw || true
+    [ ${#pw} -ge 4 ] || { echo ">> Too short: use at least 4 characters"; exit 1; }
+    printf '%s:%s\n' "$U" "$pw" | chpasswd && echo ">> Password changed. Use it for SSH from now on." ||
+      { echo ">> Could not change the password"; exit 1; }
+    ;;
+  factory-reset)
+    echo ">> Stopping apps"
+    pkill -f /usr/local/bin/gfn-app-loop
+    pkill -u $U bwrap; sleep 2; pkill -9 -u $U bwrap
+    echo ">> Signing out of apps (GeForce NOW, Steam, Moonlight, Firefox)"
+    rm -rf "$H/.var/app" "$H/.cache" "$H/.config/gfn-appliance" "$H/gfn.log"
+    echo ">> Forgetting Bluetooth devices"
+    for mac in $(bluetoothctl devices | awk '{print $2}'); do bluetoothctl remove "$mac" >/dev/null; done
+    echo ">> Forgetting Wi-Fi networks"
+    rm -f /var/lib/iwd/*.psk /var/lib/iwd/*.open 2>/dev/null
+    # Same first-boot state the installer leaves: Steam client beta (Pyrowave).
+    SB="$H/.var/app/com.valvesoftware.Steam/.local/share/Steam/package"
+    mkdir -p "$SB" && echo publicbeta > "$SB/beta"
+    chown -R $U:$U "$H/.var"
+    echo ">> Restarting"
+    sleep 2
+    systemctl reboot
+    ;;
+  *)
+    sed -n '4,12p' "$0"; exit 2 ;;
+esac

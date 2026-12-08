@@ -1,9 +1,12 @@
-# GFN Appliance
+<p align="center"><img src="branding/wordmark.png" alt="Cloud Console" width="460"></p>
+
+# Cloud Console
 
 Turns a small PC into a living-room game-streaming box. It boots straight into a full-screen,
 controller-driven app, with no desktop.
 
 - **GeForce NOW**: NVIDIA's official Linux app.
+- **Boosteroid**: Boosteroid's official Linux app (a `.deb`, see below).
 - **Moonlight**: stream games from your own PC running [Sunshine](https://github.com/LizardByte/Sunshine).
 - **Steam**: Big Picture mode (client beta, for Remote Play / Pyrowave).
 
@@ -14,11 +17,24 @@ are detected and set up too.
 
 | Action | Controller | Keyboard |
 |---|---|---|
-| System menu: switch app, Bluetooth, Settings/updates, restart, shut down | Hold the **Xbox button 3 s** | Ctrl+Alt+Del or the power button |
-| Bluetooth pairing menu | Hold **View + Menu 2 s** | F12 |
+| System menu: switch or restart app, audio output + volume, controller batteries, Bluetooth, Settings (start-up app, resolution, screen sleep, network + speed test, Wi-Fi, storage for Steam games, about, updates, logs to USB, factory reset), sleep, restart, shut down | Hold the **Xbox button 3 s**, or **View + Menu 2 s** (in Steam only View + Menu: Steam uses the Xbox button for its own menu) | Ctrl+Alt+Del or the power button |
+| Bluetooth pairing menu | System menu → Bluetooth | F12 |
 | Close a window (e.g. the sign-in browser) | | Alt+F4 |
 
 Gamepads in pairing mode are paired automatically whenever no controller is connected.
+
+Settings → Apps shows or hides each service on the main menu (hidden ones stay installed). The
+first-boot wizard asks the same question.
+
+### Boosteroid
+
+Boosteroid isn't on Flathub, and its download site refuses scripted downloads from some networks. If
+the installer can't fetch it, download `boosteroid-install-x64.deb` from
+[boosteroid.com](https://boosteroid.com/downloads), put it in `payload/extras/` before building the
+ISO (or copy it to the box and re-run `setup-gfn-box.sh`), and it is installed from there.
+
+Cloud Console is an independent project, not affiliated with NVIDIA, Boosteroid, Valve or the
+Moonlight project.
 
 ## Make the installer
 
@@ -26,10 +42,10 @@ You build the ISO yourself (it is 2.8 GB, too big for GitHub Releases). You need
 `podman` and `curl` (the ISO tools run inside a container):
 
 ```bash
-git clone https://github.com/NickUK12/gfn-appliance
-cd gfn-appliance
-./build-iso.sh                 # downloads Ubuntu 26.04 server, writes build/gfn-installer.iso
-sudo dd if=build/gfn-installer.iso of=/dev/sdX bs=4M status=progress conv=fsync
+git clone https://github.com/NickUK12/cloud-console
+cd cloud-console
+./build-iso.sh                 # downloads Ubuntu 26.04 server, writes build/cloud-console-installer.iso
+sudo dd if=build/cloud-console-installer.iso of=/dev/sdX bs=4M status=progress conv=fsync
 ```
 
 Boot the target PC from the USB stick, with **wired Ethernet** plugged in. The only question is which
